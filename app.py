@@ -793,6 +793,101 @@ def batch():
 
 
 # ============================================================
+# 아르카나 조회 (기존 /character, /batch 독립)
+# /arcana?name=갹&serverId=2012
+# ============================================================
+
+def _arcana_slot(item):
+    """공식 장비 응답에서 아르카나 슬롯만 판별한다."""
+    pos_name = str(item.get("slotPosName") or item.get("slotName") or "")
+    if "arcana" in pos_name.lower() or "아르카나" in pos_name:
+        return True
+    pos = item.get("slotPos")
+    try:
+        # 공개 커뮤니티 구현의 아르카나 슬롯 범위 (41 이상).
+        # 다른 고번호 슬롯을 잘못 포함하지 않도록 이름 확인 우선.
+        return 41 <= int(pos) <= 46 and not pos_name
+    except (TypeError, ValueError):
+        return False
+
+
+def lookup_arcana(name, server_id):
+    name = str(name or "").strip()
+    try:
+        server_id = int(server_id)
+        race = infer_race(server_id)
+    except (TypeError, ValueError) as exc:
+        return {"success": False, "name": name, "error": str(exc)}, 400
+
+    if not name:
+        return {"success": False, "error": "캐릭터명이 비어 있습니다."}, 400
+
+    session = requests.Session()
+    try:
+        search_response = session.get(
+            BASE_URL + "/ko-kr/api/search/aion2/search/v2/character",
+            params={"keyword": name, "race": race, "serverId": server_id,
+                    "page": 1, "size": 40},
+            headers=make_headers(BASE_URL + "/ko-kr/"), timeout=TIMEOUT
+        )
+        search_response.raise_for_status()
+        search_data = search_response.json()
+        if not isinstance(search_data, dict):
+            raise ValueError("캐릭터 검색 응답 형식이 올바르지 않습니다.")
+        found = next((row for row in (search_data.get("list") or [])
+                      if isinstance(row, dict) and clean_name(row.get("name")) == name
+                      and row.get("characterId")), None)
+        if not found:
+            return {"success": False, "name": name, "serverId": server_id,
+                    "error": "해당 서버에서 캐릭터를 찾지 못했습니다."}, 404
+        character_id = unquote(str(found["characterId"]))
+        equipment_response = session.get(
+            BASE_URL + "/api/character/equipment",
+            params={"lang": "ko", "characterId": character_id,
+                    "serverId": server_id},
+            headers=make_headers(BASE_URL + "/ko-kr/characters/" + str(server_id) + "/" + character_id),
+            timeout=TIMEOUT
+        )
+        equipment_response.raise_for_status()
+        data = equipment_response.json()
+        if not isinstance(data, dict) or not data:
+            return {"success": False, "name": name, "serverId": server_id,
+                    "error": "장비 API가 빈 응답을 반환했습니다."}, 502
+        equipment = data.get("equipment")
+        if not isinstance(equipment, dict) or not isinstance(equipment.get("equipmentList"), list):
+            return {"success": False, "name": name, "serverId": server_id,
+                    "error": "장비 목록을 확인할 수 없습니다. (접근 제한 또는 응답 변경)"}, 502
+        items = []
+        for item in equipment["equipmentList"]:
+            if not isinstance(item, dict) or not _arcana_slot(item):
+                continue
+            items.append({
+                "slot": str(item.get("slotPosName") or item.get("slotName") or item.get("slotPos") or ""),
+                "name": clean_name(item.get("name")),
+                "grade": item.get("grade") or item.get("gradeName") or "",
+                "enchantLevel": item.get("enchantLevel") if item.get("enchantLevel") is not None else 0,
+            })
+        return {"success": True, "name": clean_name(found.get("name")) or name,
+                "serverId": server_id, "arcana": items, "count": len(items)}, 200
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        # 원본 API와 별도로 오류를 반환한다. 빈 장비 데이터를 성공 처리하지 않는다.
+        return {"success": False, "name": name, "serverId": server_id,
+                "error": "아르카나 조회 실패: " + str(exc)}, 502
+    finally:
+        session.close()
+
+
+@app.get("/arcana")
+def arcana():
+    name = request.args.get("name", "").strip()
+    server_id = request.args.get("serverId", "").strip()
+    if not name or not server_id:
+        return jsonify({"success": False, "error": "name과 serverId가 필요합니다."}), 400
+    result, status = lookup_arcana(name, server_id)
+    return jsonify(result), status
+
+
+# ============================================================
 # 직접 실행
 # ============================================================
 
