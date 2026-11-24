@@ -811,7 +811,41 @@ def _arcana_slot(item):
         return False
 
 
-def lookup_arcana(name, server_id):
+def _arcana_options(item, character_id, server_id):
+    # One independent detail request for the equipped item, not catalog defaults.
+    result = {"optionsStatus": "unavailable", "mainStats": [], "subStats": [], "subSkills": []}
+    if item.get("id") is None or item.get("slotPos") is None:
+        return result
+    try:
+        with requests.Session() as session:
+            response = session.get(
+                BASE_URL + "/api/character/equipment/item",
+                params={"lang": "ko", "characterId": character_id, "serverId": server_id,
+                        "id": item["id"], "slotPos": item["slotPos"],
+                        "enchantLevel": item.get("enchantLevel") or 0,
+                        "exceedLevel": item.get("exceedLevel") or 0},
+                headers=make_headers(BASE_URL + "/ko-kr/characters/" + str(server_id) + "/" + character_id),
+                timeout=TIMEOUT)
+            response.raise_for_status()
+            detail = response.json()
+        if not isinstance(detail, dict):
+            return result
+        if isinstance(detail.get("itemDetail"), dict):
+            detail = detail["itemDetail"]
+        if not any(isinstance(detail.get(key), list) for key in ("mainStats", "subStats", "subSkills")):
+            return result
+        for key in ("mainStats", "subStats", "subSkills"):
+            value_key = "level" if key == "subSkills" else "value"
+            for row in detail.get(key) or []:
+                if isinstance(row, dict) and row.get("name") and row.get(value_key) is not None:
+                    result[key].append({"name": clean_name(row["name"]), value_key: row[value_key]})
+        result["optionsStatus"] = "ok"
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+    return result
+
+
+def lookup_arcana(name, server_id, include_options=False):
     name = str(name or "").strip()
     try:
         server_id = int(server_id)
@@ -858,15 +892,22 @@ def lookup_arcana(name, server_id):
             return {"success": False, "name": name, "serverId": server_id,
                     "error": "장비 목록을 확인할 수 없습니다. (접근 제한 또는 응답 변경)"}, 502
         items = []
+        selected = []
         for item in equipment["equipmentList"]:
             if not isinstance(item, dict) or not _arcana_slot(item):
                 continue
+            selected.append(item)
             items.append({
                 "slot": str(item.get("slotPosName") or item.get("slotName") or item.get("slotPos") or ""),
                 "name": clean_name(item.get("name")),
                 "grade": item.get("grade") or item.get("gradeName") or "",
                 "enchantLevel": item.get("enchantLevel") if item.get("enchantLevel") is not None else 0,
             })
+        if include_options:
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                details = executor.map(lambda item: _arcana_options(item, character_id, server_id), selected)
+                for item, detail in zip(items, details):
+                    item.update(detail)
         return {"success": True, "name": clean_name(found.get("name")) or name,
                 "serverId": server_id, "arcana": items, "count": len(items)}, 200
     except (requests.RequestException, ValueError, TypeError) as exc:
@@ -883,8 +924,12 @@ def arcana():
     server_id = request.args.get("serverId", "").strip()
     if not name or not server_id:
         return jsonify({"success": False, "error": "name과 serverId가 필요합니다."}), 400
-    result, status = lookup_arcana(name, server_id)
-    return jsonify(result), status
+    result, status = lookup_arcana(name, server_id, request.args.get("options") == "1")
+    response = jsonify(result)
+    # This endpoint is already public when no API key is configured. Allow read-only browser GET only in that case.
+    if not API_KEY:
+        response.headers["Access-Control-Allow-Origin"] = "*"
+    return response, status
 
 
 # ============================================================
