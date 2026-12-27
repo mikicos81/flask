@@ -24,8 +24,11 @@ def probe(url, opener=None):
             if code != 200:
                 return code, "unexpected_http"
             try:
-                body = json.loads(response.read(4096))
-            except (ValueError, UnicodeError):
+                raw = response.read(4097)
+                if len(raw) > 4096:
+                    return code, "response_too_large"
+                body = json.loads(raw)
+            except (ValueError, UnicodeError, RecursionError):
                 return code, "invalid_json"
             if not isinstance(body, dict) or body.get("status") != "ok" or body.get("service") != "AION2 Legion API":
                 return code, "unexpected_response"
@@ -35,6 +38,8 @@ def probe(url, opener=None):
         exc.close()
         reason = "not_found" if code == 404 else "server_error" if code >= 500 else "unexpected_http"
         return code, reason
+    except ValueError:
+        return 0, "invalid_http_response"
     except HTTPException:
         return 0, "http_protocol_error"
     except (URLError, TimeoutError, OSError) as exc:
