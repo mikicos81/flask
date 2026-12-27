@@ -95,6 +95,7 @@ jobs:
         with:
           token: ${{ secrets.CLOUDTYPE_TOKEN }}
           ghtoken: ${{ secrets.GHP_TOKEN }}
+          scope: mikicos81
 
 
       # =====================================================
