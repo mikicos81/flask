@@ -4,13 +4,13 @@ on:
   push:
     branches:
       - main
-
-  # 1시간마다 서버 상태 확인
   schedule:
     - cron: '15 * * * *'
-
-  # GitHub에서 수동 실행 버튼도 활성화
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
 
 concurrency:
   group: aion2-cloudtype-deploy
@@ -18,79 +18,54 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
+    env:
+      HEALTH_URL: "https://port-0-aion2-api-muo5wdhf0612cecf.sel3.cloudtype.app/"
     steps:
-      # =====================================================
-      # 저장소 가져오기
-      # =====================================================
+      - name: Record trigger
+        run: |
+          echo "Trigger=$GITHUB_EVENT_NAME run=$GITHUB_RUN_ID UTC=$(date -u +%FT%TZ)"
+          echo "KST=$(TZ=Asia/Seoul date +%FT%T%z)"
+
       - name: Checkout
         uses: actions/checkout@v4
 
-
-      # =====================================================
-      # 예약 실행일 때만 Cloudtype 서버 상태 확인
-      #
-      # push 또는 수동 실행일 때는 상태 확인 없이 배포
-      # =====================================================
       - name: Check AION2 API server
         id: health
         if: github.event_name == 'schedule'
         shell: bash
         run: |
-          URL="https://port-0-aion2-api-muo5wdhf0612cecf.sel3.cloudtype.app/"
+          python3 .github/scripts/cloudtype_health.py --url "$HEALTH_URL" --phase scheduled --attempts 3 --delay 5
 
-          echo "Cloudtype 서버 상태 확인"
-          echo "$URL"
-
-          STATUS="000"
-
-          for i in 1 2 3
-          do
-            STATUS=$(curl \
-              -L \
-              -sS \
-              -o /dev/null \
-              -w "%{http_code}" \
-              --connect-timeout 10 \
-              --max-time 20 \
-              "$URL" || true)
-
-            echo "확인 $i / HTTP $STATUS"
-
-            if [ "$STATUS" = "200" ]; then
-              break
-            fi
-
-            sleep 5
-          done
-
-          if [ "$STATUS" = "200" ]; then
-
-            echo "Cloudtype 서버 정상"
-            echo "alive=true" >> "$GITHUB_OUTPUT"
-
-          else
-
-            echo "Cloudtype 서버 중지 또는 접속 불가"
-            echo "alive=false" >> "$GITHUB_OUTPUT"
-
+      - name: Guard against repeated failed recovery
+        id: recovery_guard
+        if: github.event_name == 'schedule' && steps.health.outputs.result == 'not_found'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Recovery suppressed: scheduled workflow rerun; use a fresh manual deployment after checking the error."
+            exit 1
           fi
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cloudtype.yml/runs?branch=main&status=completed&per_page=1" --jq '.workflow_runs[0].conclusion // "none"')
+          echo "Previous completed workflow conclusion: ${previous:-none}"
+          if [ "$previous" != success ]; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Recovery suppressed: previous completed run was not successful; inspect the previous run and restore manually if permitted."
+            exit 1
+          fi
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
 
-
-      # =====================================================
-      # Cloudtype 연결
-      #
-      # 아래 경우에만 실행
-      #
-      # 1. main 브랜치 push
-      # 2. 수동 실행
-      # 3. 예약 검사에서 서버가 죽어 있음
-      # =====================================================
       - name: Connect deploy key
+        id: connect
         if: >
           github.event_name != 'schedule' ||
-          steps.health.outputs.alive != 'true'
+          steps.recovery_guard.outputs.allowed == 'true'
         uses: cloudtype-github-actions/connect@v1
         with:
           token: ${{ secrets.CLOUDTYPE_TOKEN }}
@@ -102,9 +77,10 @@ jobs:
       # Cloudtype 배포
       # =====================================================
       - name: Deploy
+        id: deploy
         if: >
           github.event_name != 'schedule' ||
-          steps.health.outputs.alive != 'true'
+          steps.recovery_guard.outputs.allowed == 'true'
         uses: cloudtype-github-actions/deploy@v1
         with:
           token: ${{ secrets.CLOUDTYPE_TOKEN }}
@@ -136,14 +112,51 @@ jobs:
 
               preset: python-flask
 
-
-      # =====================================================
-      # 정상이라 재배포가 필요 없는 경우
-      # =====================================================
-      - name: Server already running
-        if: >
-          github.event_name == 'schedule' &&
-          steps.health.outputs.alive == 'true'
+      - name: Verify server after deployment
+        id: verify
+        if: steps.deploy.outcome == 'success'
+        shell: bash
         run: |
-          echo "AION2 Cloudtype 서버가 정상 실행 중입니다."
-          echo "재배포하지 않습니다."
+          python3 .github/scripts/cloudtype_health.py --url "$HEALTH_URL" --phase after_deploy --attempts 10 --delay 15
+
+      - name: Record recovery outcome
+        if: always()
+        env:
+          HEALTH_RESULT: ${{ steps.health.outputs.result }}
+          HEALTH_OUTCOME: ${{ steps.health.outcome }}
+          GUARD_OUTCOME: ${{ steps.recovery_guard.outcome }}
+          CONNECT_OUTCOME: ${{ steps.connect.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          VERIFY_RESULT: ${{ steps.verify.outputs.result }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        shell: bash
+        run: |
+          {
+            echo "## Cloudtype recovery"
+            echo "- UTC: $(date -u +%FT%TZ)"
+            echo "- KST: $(TZ=Asia/Seoul date +%FT%T%z)"
+            echo "- Trigger: $GITHUB_EVENT_NAME"
+            echo "- Run: $GITHUB_RUN_ID"
+            echo "- Health: ${HEALTH_OUTCOME:-not_run} / ${HEALTH_RESULT:-not_run}"
+            echo "- Recovery guard: ${GUARD_OUTCOME:-not_run}"
+            echo "- Connect: ${CONNECT_OUTCOME:-not_run}"
+            echo "- Deploy: ${DEPLOY_OUTCOME:-not_run}"
+            echo "- Verify: ${VERIFY_OUTCOME:-not_run} / ${VERIFY_RESULT:-not_run}"
+            if [ "$VERIFY_RESULT" = healthy ]; then
+              echo "- Result: verified healthy"
+            elif [ "$CONNECT_OUTCOME" = failure ]; then
+              echo "- Result: Cloudtype connection failed; see Connect deploy key log"
+            elif [ "$DEPLOY_OUTCOME" = failure ]; then
+              echo "- Result: Cloudtype deployment failed; see Deploy log"
+            elif [ "$DEPLOY_OUTCOME" = success ] && [ "$VERIFY_RESULT" != healthy ]; then
+              echo "- Result: deployment returned but server health was not verified"
+            elif [ "$GUARD_OUTCOME" = failure ]; then
+              echo "- Result: recovery suppressed after previous failure, or previous workflow status unavailable; inspect Actions log"
+            elif [ "$HEALTH_OUTCOME" = failure ]; then
+              echo "- Result: health check failed; automatic deploy skipped to avoid false recovery"
+            elif [ "$HEALTH_RESULT" = healthy ]; then
+              echo "- Result: server already healthy; no deploy"
+            else
+              echo "- Result: incomplete or skipped; inspect individual job steps"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
